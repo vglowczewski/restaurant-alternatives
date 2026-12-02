@@ -1,10 +1,83 @@
 # Manhattan Restaurant Alternatives
 
-A Streamlit app that suggests comparable Manhattan restaurants for a restaurant you name.
-It uses public NYC Open Data for the directory and, optionally, Yelp for rating, review
-count and price. Explanations are template-written from the data — there are **no LLM calls**.
+Type in a Manhattan restaurant and get a short list of comparable places: same cuisine, nearby, well rated, and less crowded than the one you named.
 
-## Setup (Windows, Python 3.12)
+The restaurant directory comes from NYC Open Data. Ratings, review counts and price levels optionally come from Yelp. Result explanations are generated from templates filled with the underlying data, so every statement in a result can be traced to a specific field. The app makes no LLM calls.
+
+> **Yelp terms of use:** Yelp's permission for this kind of use has not been confirmed, and I have not decided whether to replace Yelp with another licensed source. Check Yelp's current API terms before deploying publicly.
+
+## How it works
+
+1. **Find the reference restaurant.** Matching runs locally against the directory: exact name, then alias, then the five closest fuzzy matches. You always pick from a list that shows addresses, so the app never guesses. Chains with several branches always ask you to choose.
+2. **Set filters** (rating, review count, price, distance, cuisine), or keep the defaults.
+3. **Click "Find alternatives".** Yelp is queried only on this click, never in the background.
+4. **Review the results.** Each card shows a cuisine-match label, a plain-language explanation, the supporting data, and when the Yelp data was fetched. A map and a "Filters actually applied" panel show what was used.
+
+### Retrieval pipeline
+
+| Stage | Source | What happens |
+|---|---|---|
+| 1. Candidate selection | Local directory | Remove the reference and any branches sharing its name. Apply the distance limit and required cuisine. Rank, and keep the top 40. |
+| 2. Enrichment | Yelp, with cache | Look up the reference and the 40 candidates, using cached data where possible. Apply the rating, review and price filters. Return the top 10. |
+| Fallback | Local directory | If Yelp is unavailable, return the Stage 1 top 10 and label the results "Yelp data unavailable". |
+
+Stage 2 details:
+- Restaurants without a known Yelp ID are matched by name and address. Uncertain matches are skipped and shown as "not enriched" rather than guessed.
+- A single click makes at most 45 Yelp calls.
+- The fallback triggers on a missing key, Yelp being disabled, 401/403 or 429 responses, an exhausted call budget, or only expired cache data being available.
+
+### Cuisine similarity
+
+Similarity is based on cuisine labels only:
+
+| Relationship | Score | Label |
+|---|---|---|
+| Same cuisine | 1.0 | "same cuisine" |
+| Same family, different cuisine | 0.6 | "related cuisine" |
+| Anything else | excluded | n/a |
+
+Rating, reviews, price and distance are never part of this score. Restaurants in the *Other/Unclassified* family (Fusion, Other, Not Listed/Not Applicable, Australian) are not recommended and cannot be used as a reference, because their labels are too vague to compare.
+
+### Filters
+
+All limits are inclusive, and the defaults are starting assumptions you can change.
+
+| Filter | Default |
+|---|---|
+| Minimum rating | 4.0 |
+| Minimum reviews | 20 |
+| Maximum reviews, relative | 50% of the reference's review count |
+| Maximum reviews, absolute | none |
+| Price cap | none |
+| Maximum distance | none |
+| Required cuisine | none |
+
+When both maximum-review limits are set, the stricter one applies:
+`effective_max_reviews = min(absolute_max, int(reference_reviews × ratio))`.
+If the reference has no review count, the relative limit is turned off. The app explains conflicting limits and suggests which filter to relax when nothing matches. It never changes your settings silently.
+
+### Ranking
+
+Results are sorted by the following keys, in order:
+
+1. Cuisine band
+2. Distance band (≤1 km, ≤3 km, ≤5 km, >5 km, unknown last), using haversine distance
+3. Price-level gap from the reference
+4. Higher rating
+5. Exact distance
+6. Name
+
+If the reference is missing the value for a tier, that tier is skipped for every candidate and listed with the reason. Unknown values never count as a match, and unknown price is not treated as cheap.
+
+### Explanations
+
+Each explanation is built from a template that includes a clause only when the underlying value is known. For example:
+
+> Same cuisine (Italian); 1.2 km away; has 15% as many reviews as your reference; price information is unavailable.
+
+## Getting started
+
+**Requirements:** Python 3.12. The commands below are for Windows PowerShell.
 
 ```powershell
 py -3.12 -m venv .venv
@@ -14,127 +87,89 @@ copy .env.example .env      # optional: add YELP_API_KEY to enable Yelp
 streamlit run app.py
 ```
 
-With no key (or `YELP_ENABLED=false`) the app runs in **local mode**: cuisine and distance
-only, with the rating/review/price filters disabled and a visible explanation.
+Without a Yelp key, or with `YELP_ENABLED=false`, the app runs in **local mode**. It ranks by cuisine and distance only, the rating, review and price filters are disabled, and the interface says so.
 
-### Settings (`.env` locally, Streamlit Secrets when deployed)
+### Configuration
 
-| Name | Default | Meaning |
+Set these in `.env` locally, or in Streamlit Secrets when deployed.
+
+| Setting | Default | Description |
 |---|---|---|
-| `YELP_API_KEY` | — | Yelp Fusion API key. Missing = local mode. |
-| `YELP_ENABLED` | `true` | `false` switches Yelp off entirely. |
-| `YELP_DAILY_LIMIT` | `300` | Max Yelp calls per UTC day. |
-| `YELP_TOTAL_LIMIT` | `4500` | Lifetime call budget (stored in the `yelp_quota` table). When reached: local mode with "Yelp trial call budget used up". |
+| `YELP_API_KEY` | none | Yelp Fusion API key. If missing, the app runs in local mode. |
+| `YELP_ENABLED` | `true` | Set to `false` to turn Yelp off entirely. |
+| `YELP_DAILY_LIMIT` | `300` | Maximum Yelp calls per UTC day. |
+| `YELP_TOTAL_LIMIT` | `4500` | Lifetime call budget, stored in the `yelp_quota` table. Once reached, the app falls back to local mode and shows "Yelp trial call budget used up". |
 
-## Data build
+## Data
+
+### Building the directory
 
 ```powershell
 python scripts/build_directory.py
 ```
 
-Downloads the DOHMH *New York City Restaurant Inspection Results* (Socrata dataset
-`43nn-pn8j`), filters to Manhattan, keeps the most recent inspection per restaurant (CAMIS),
-drops restaurants whose latest inspection is older than 18 months, and writes:
+This script downloads the NYC DOHMH *Restaurant Inspection Results* dataset (Socrata ID `43nn-pn8j`) and:
 
-- `data/directory.csv` — `nyc_id, name, address, zip, lat, lon, cuisine, cuisine_family`
-  (missing coordinates are left empty, never guessed)
-- `data/cuisine_families.csv` — each cuisine mapped to one of ≤15 conservative families
-- `data/aliases.csv` — header only (`alias, nyc_id, source`); add your own aliases here
+1. Keeps Manhattan restaurants only.
+2. Keeps the most recent inspection per restaurant (`CAMIS`).
+3. Drops restaurants whose latest inspection is more than 18 months old.
 
-These three files are public open data and are committed. The runtime SQLite database
-(`data/cache/`) is created on startup and is never committed.
+It writes three files to `data/`:
 
-## Tests
+| File | Contents |
+|---|---|
+| `directory.csv` | `nyc_id, name, address, zip, lat, lon, cuisine, cuisine_family`. Missing coordinates are left empty, never guessed. |
+| `cuisine_families.csv` | Maps each cuisine to one of at most 15 conservative families. |
+| `aliases.csv` | Header only (`alias, nyc_id, source`). Add your own aliases here. |
+
+These files are public open data and are committed to the repo. The runtime SQLite database in `data/cache/` is created on startup and is not committed.
+
+### Refreshing the Yelp cache
+
+Yelp data is kept for at most 24 hours. To refresh it manually:
+
+```powershell
+python refresh.py YELP_ID [YELP_ID ...]     # refresh specific IDs
+python refresh.py --ids-file ids.txt        # refresh IDs listed in a file
+python refresh.py --purge-only              # delete expired entries only
+```
+
+`refresh.py` only refreshes IDs you give it. It never discovers IDs and never runs on a schedule. Mappings from NYC ID to Yelp ID can be exported and imported as CSV from the app's sidebar.
+
+## Testing
 
 ```powershell
 pytest
 ```
 
-All tests use synthetic data and mocked Yelp responses — no network and no real Yelp data.
-`tests/test_app.py` runs the app end to end in local mode with Streamlit's `AppTest`.
+Tests use synthetic data and mocked Yelp responses, so they need no network access or Yelp key. `tests/test_app.py` runs the full app in local mode using Streamlit's `AppTest`.
 
-## Using the app
+## Deployment (Streamlit Community Cloud)
 
-1. Type a restaurant name. Matching is local: exact name → alias → fuzzy top 5.
-   You always choose from names shown **with addresses**; a fuzzy score never picks for you,
-   and restaurants with several branches always require a choice.
-2. Confirm the reference and set filters.
-3. Click **Find alternatives**. This click is the only time Yelp is ever called.
-4. Read the result cards (label, explanation, evidence, Yelp fetched-at time), the map, and
-   the "Filters actually applied" panel.
-
-### Refreshing the Yelp cache
-
-```powershell
-python refresh.py YELP_ID [YELP_ID ...]     # refresh a fixed list of IDs
-python refresh.py --ids-file ids.txt
-python refresh.py --purge-only              # only delete expired entries
-```
-
-`refresh.py` never discovers IDs or runs on a schedule. Mappings (NYC id → Yelp id) can be
-exported/imported as CSV from the app's sidebar.
-
-## Methodology
-
-**Cuisine similarity** (the only "score"): same cuisine = 1.0 ("same cuisine"); same
-family but different cuisine = 0.6 ("related cuisine"); anything else is excluded. Rating,
-reviews, price and distance never enter this score. Restaurants in the *Other/Unclassified*
-family (Fusion, Other, Not Listed/Not Applicable, Australian) are never recommended and
-cannot be used as a reference.
-
-**Two-stage retrieval.**
-- *Stage 1 (local):* exclude the reference and all branches with the same normalized name;
-  apply optional distance limit and required cuisine; rank; keep the top 40.
-- *Stage 2 (Yelp, on click only):* cache-first lookup of the reference and those 40
-  (Business Match by name + address when no mapping exists; uncertain matches are skipped
-  and labelled "not enriched"); hard cap of 45 calls per click; then rating, review and
-  price filters apply and the top 10 are returned.
-- *Fallback:* no key, Yelp disabled, 401/403, 429, exhausted budget, or only expired data →
-  Stage 1 top 10 with "Yelp data unavailable".
-
-**Filters** (defaults are starting assumptions; all limits inclusive): min rating 4.0,
-min reviews 20, max reviews 50% of the reference, optional absolute max reviews, price cap,
-max distance, required cuisine. `effective_max_reviews = min(absolute_max, int(reference_reviews × ratio))`.
-A missing reference review count disables the relative limit; conflicting limits are
-explained; empty results suggest which filter to relax. Settings are never changed silently.
-
-**Ranking** (ascending): cuisine band → distance band (≤1, ≤3, ≤5, >5 km, unknown last;
-haversine) → price-level gap → higher rating → exact distance → name. A tier whose
-reference value is missing is skipped for everyone and listed with its reason. Unknown
-values never count as a match, and unknown price is not treated as cheap.
-
-**Explanations** are templates with clauses only for known values, e.g.
-*"Same cuisine (Italian); 1.2 km away; has 15% as many reviews as your reference; price
-information is unavailable."*
-
-## Limitations
-
-- Similarity reflects cuisine labels only — not menu, atmosphere or quality. Inspection-data
-  cuisine labels are coarse and sometimes wrong.
-- The directory comes from health inspections: it may include closed restaurants or miss
-  new ones, and branch detection is by exact normalized name only.
-- Some restaurants have no coordinates; they are excluded from distance filtering and the map.
-- Yelp data is held for at most 24 hours; with an empty cache, every click may spend calls.
-  The 45-call cap means some candidates can remain "not enriched".
-- Streamlit Community Cloud disk is not persistent: the cache, mappings and quota counter
-  can reset on redeploy/restart (so the lifetime counter is a safeguard, not a guarantee —
-  watch your usage in the Yelp developer console too).
-- Yelp's permission for this use is an open question (see warning above), as is whether to
-  replace Yelp with another licensed source for ratings and review counts.
-
-## Deploying on Streamlit Community Cloud
-
-1. Push this repo to GitHub (check that `.env`, `.streamlit/secrets.toml` and `data/cache/`
-   are not tracked: `git ls-files`).
-2. At <https://share.streamlit.io>, click **Create app** → choose the repo, branch `main`,
-   main file `app.py`.
-3. Under **Advanced settings**, pick Python 3.12 and paste secrets in TOML format
-   (see `.streamlit/secrets.toml.example`), or leave them empty for local mode:
+1. Push the repo to GitHub. Confirm that `.env`, `.streamlit/secrets.toml` and `data/cache/` are not tracked (`git ls-files`).
+2. At <https://share.streamlit.io>, choose **Create app**, then select the repo, branch `main` and main file `app.py`.
+3. Under **Advanced settings**, select Python 3.12 and paste your secrets in TOML format (see `.streamlit/secrets.toml.example`), or leave them empty to run in local mode:
    ```toml
    YELP_API_KEY = "..."
    YELP_ENABLED = "true"
    YELP_DAILY_LIMIT = "300"
    YELP_TOTAL_LIMIT = "4500"
    ```
-4. Deploy. The app loads `data/directory.csv` from the repo and creates an empty SQLite
-   cache at startup.
+4. Deploy. The app reads `data/directory.csv` from the repo and creates an empty SQLite cache on startup.
+
+## Limitations
+
+**Matching quality**
+- Similarity uses cuisine labels only. It does not consider menu, atmosphere or food quality, and the labels in inspection data are coarse and sometimes wrong.
+
+**Directory data**
+- The directory is built from health inspections, so it can include closed restaurants and miss new ones.
+- Branch detection uses exact normalized names only.
+- Some restaurants have no coordinates. They are excluded from distance filtering and from the map.
+
+**Yelp data**
+- Yelp data is held for at most 24 hours, so with an empty cache every click can use up calls.
+- The 45-call cap per click means some candidates may stay "not enriched".
+
+**Hosting**
+- Streamlit Community Cloud disk storage is not persistent. The cache, ID mappings and quota counter can reset on redeploy or restart, so the lifetime call limit is a safeguard rather than a guarantee. Check your usage in the Yelp developer console as well.
