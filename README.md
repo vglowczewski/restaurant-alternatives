@@ -4,7 +4,7 @@ Type in a Manhattan restaurant and get a short list of comparable places: same c
 
 The restaurant directory comes from NYC Open Data. Ratings, review counts and price levels optionally come from Yelp. Result explanations are generated from templates filled with the underlying data, so every statement in a result can be traced to a specific field. The app makes no LLM calls.
 
-> **Yelp terms of use:** Yelp's permission for this kind of use has not been confirmed, and I have not decided whether to replace Yelp with another licensed source. Check Yelp's current API terms before deploying publicly.
+Yelp API limits: The app uses a Yelp Places API key, which limits how many calls can be made. To stay within that limit, Yelp is queried only on demand, responses are cached, and the app enforces its own per-click, daily and lifetime call budgets (see Configuration). When a budget runs out, the app falls back to local mode without pulling review data.
 
 ## How it works
 
